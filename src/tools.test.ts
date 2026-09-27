@@ -689,3 +689,12 @@ describe("stamping with revision-checked writes (fork, ported to v0.14+)", () =>
         assert.equal(vault.content, "---\ntitel: x\n---\nold\n");
     });
 });
+
+test("a missing or unknown by gives an error that says what to send", () => {
+    const stamp = { dateField: "senast_ändrad", byField: "senast_av", byValues: ["desktop", "code-vps"], folders: null, timeZone: "UTC" };
+    const tool = captureWith(stamp).find((t) => t.name === "write_note");
+    const missing = tool.parameters.safeParse({ path: "a.md", content: "x" });
+    assert.match(missing.error.issues[0].message, /^Required: pass by = the surface that writes \(one of: desktop, code-vps\)/);
+    const bad = tool.parameters.safeParse({ path: "a.md", content: "x", by: "nobody" });
+    assert.match(bad.error.issues[0].message, /^Unknown value "nobody"/);
+});

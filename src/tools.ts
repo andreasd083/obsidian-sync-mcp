@@ -7,7 +7,7 @@ import { allowedActions, checkWrite, describeFolders, describeWriteScope, type W
 import { describeListing, describeNoMatch } from "./list-format.js";
 import { describeHits, describeQuery, describeSync, type SyncStatus } from "./search-format.js";
 import { BACKSLASH_FOLDER_MESSAGE } from "./note-path.js";
-import { applyStamp, todayIn, type StampConfig } from "./stamp.js";
+import { applyStamp, byErrorMessage, todayIn, type StampConfig } from "./stamp.js";
 
 const debugLogging = process.env.LOG_LEVEL === "debug";
 
@@ -285,7 +285,11 @@ export function registerTools(
     // required on every content write, so a surface cannot forget to say who it is.
     const stampParams = stamp
         ? {
-              by: (stamp.byValues ? z.enum(stamp.byValues) : z.string().min(1)).describe(
+              // zod v4: `error` replaces v3's errorMap; issue.input is the value received (undefined when missing).
+              by: (stamp.byValues
+                  ? z.enum(stamp.byValues, { error: (issue) => byErrorMessage(stamp.byValues, issue.input) })
+                  : z.string({ error: (issue) => byErrorMessage(null, issue.input) }).min(1)
+              ).describe(
                   `Who writes: the value set in ${stamp.byField}. Required.`,
               ),
               mechanical: z
