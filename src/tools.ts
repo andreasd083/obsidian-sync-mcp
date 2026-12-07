@@ -7,6 +7,7 @@ import { allowedActions, checkWrite, describeFolders, describeWriteScope, type W
 import { describeListing, describeNoMatch } from "./list-format.js";
 import { describeHits, describeQuery, describeSync, type SyncStatus } from "./search-format.js";
 import { BACKSLASH_FOLDER_MESSAGE } from "./note-path.js";
+import { applyStamp, todayIn, type StampConfig } from "./stamp.js";
 
 const debugLogging = process.env.LOG_LEVEL === "debug";
 
@@ -268,6 +269,7 @@ export function registerTools(
     readOnly = false,
     writeFolders: WriteScope = null,
     syncBeforeSearch?: SyncBeforeSearch,
+    stamp: StampConfig | null = null,
 ) {
     if (readOnly) {
         console.log(`READ_ONLY mode: write tools disabled (${WRITE_TOOLS.join(", ")}).`);
@@ -275,6 +277,39 @@ export function registerTools(
         console.log(`WRITE_FOLDERS: writes restricted to ${describeFolders(writeFolders)}.`);
     }
     const writeScopeNote = describeWriteScope(writeFolders);
+    if (stamp && !readOnly) {
+        console.log(`STAMP_FIELDS: write_note/edit_note set ${stamp.dateField} and ${stamp.byField}` +
+            (stamp.folders ? ` inside ${describeFolders(stamp.folders)}` : "") + ".");
+    }
+    // Stamping parameters, present only when STAMP_FIELDS is configured. `by` is then
+    // required on every content write, so a surface cannot forget to say who it is.
+    const stampParams = stamp
+        ? {
+              by: (stamp.byValues ? z.enum(stamp.byValues) : z.string().min(1)).describe(
+                  `Who writes: the value set in ${stamp.byField}. Required.`,
+              ),
+              mechanical: z
+                  .boolean()
+                  .optional()
+                  .describe(
+                      `Set true for a content-neutral change (tag fix, path rewrite, formatting): ${stamp.dateField} and ${stamp.byField} are then left untouched.`,
+                  ),
+          }
+        : {};
+    const stampNote = stamp
+        ? ` Sets ${stamp.dateField} and ${stamp.byField} in the frontmatter unless mechanical is true or the content itself changes them.`
+        : "";
+    /** Stamp `updated` if configured; returns the text to write and a report line ("" when off). */
+    const stampFor = (path: string, existing: string | null, updated: string, args: any) => {
+        if (!stamp) return { content: updated, report: "" };
+        return applyStamp(path, existing, updated, {
+            by: args.by,
+            mechanical: args.mechanical,
+            today: todayIn(stamp.timeZone),
+            config: stamp,
+        });
+    };
+    const withReport = (text: string, report: string) => (report ? `${text}\n${report}` : text);
     const _addTool = server.addTool.bind(server);
     server.addTool = (tool: any) => {
         const original = tool.execute;
@@ -311,31 +346,43 @@ export function registerTools(
     if (!readOnly) server.addTool({
         name: "write_note",
         description:
-            "Write or update a note in the Obsidian vault. Creates the note if it doesn't exist. Replaces the entire content if it does — read first if you need to preserve existing content." + writeScopeNote,
+            "Write or update a note in the Obsidian vault. Creates the note if it doesn't exist. Replaces the entire content if it does — read first if you need to preserve existing content." + writeScopeNote + stampNote,
         parameters: z.object({
             path: z.string().describe("Vault-relative path to the note, e.g. 'daily/2026-03-23.md'"),
             content: z.string().describe("Full markdown content for the note"),
             expected_revision: expectedRevisionParam,
+            ...stampParams,
         }),
-        execute: async ({ path, content, expected_revision }) => {
+        execute: async (args: any) => {
+            const { path, expected_revision } = args;
             if (expected_revision !== undefined) {
                 // A revision names an existing note, so this is an update.
                 const denied = checkWrite(path, "update", writeFolders);
                 if (denied) return denied;
                 if (!vault.updateNote) return NO_REVISIONS_MESSAGE;
                 try {
-                    const { revision } = await vault.updateNote(path, () => content, { expectedRevision: expected_revision });
+                    // Stamped against the text at the expected revision, inside the revision-checked write.
+                    let report = "";
+                    const { content, revision } = await vault.updateNote(path, (existing) => {
+                        const stamped = stampFor(path, existing, args.content, args);
+                        report = stamped.report;
+                        return stamped.content;
+                    }, { expectedRevision: expected_revision });
                     searchIndex.update(path, content, Date.now());
-                    return `Note saved: ${path}\nRevision: ${revision}\n[Open in Obsidian](${makeDeepLink(vaultName, path)})`;
+                    return withReport(`Note saved: ${path}\nRevision: ${revision}\n[Open in Obsidian](${makeDeepLink(vaultName, path)})`, report);
                 } catch (err) {
                     if (err instanceof RevisionMismatchError) return describeMismatch(err);
                     if (err instanceof NoteNotFoundError) return `Note not found: ${path}`;
                     throw err;
                 }
             }
+            // The stamp compares with the note's current text to keep fields the call
+            // itself changed; the write that follows keeps upstream's revision check.
+            const existing = stamp ? await vault.readNote(path) : null;
+            const { content, report } = stampFor(path, existing, args.content, args);
             const refused = await writeNoteChecked(vault, searchIndex, writeFolders, path, content);
             if (refused !== null) return refused;
-            return `Note saved: ${path}\n[Open in Obsidian](${makeDeepLink(vaultName, path)})`;
+            return withReport(`Note saved: ${path}\n[Open in Obsidian](${makeDeepLink(vaultName, path)})`, report);
         },
     });
 
@@ -547,7 +594,7 @@ export function registerTools(
     if (!readOnly) server.addTool({
         name: "edit_note",
         description:
-            "Edit a note without rewriting it. Use 'append' (default) to add content to the end, 'prepend' to add after frontmatter, or 'replace' to swap old_text with new content. For replace, the old_text must match exactly once." + writeScopeNote,
+            "Edit a note without rewriting it. Use 'append' (default) to add content to the end, 'prepend' to add after frontmatter, or 'replace' to swap old_text with new content. For replace, the old_text must match exactly once." + writeScopeNote + stampNote,
         parameters: z.object({
             path: z.string().describe("Vault-relative path to the note, e.g. 'daily/2026-03-25.md'"),
             content: z.string().describe("Text to append, prepend, or use as replacement for old_text"),
@@ -560,13 +607,22 @@ export function registerTools(
                 .optional()
                 .describe("Required for replace operation. Exact text to find and replace. Must match exactly once."),
             expected_revision: expectedRevisionParam,
+            ...stampParams,
         }),
-        execute: async ({ path, content: newContent, operation, old_text, expected_revision }) => {
+        execute: async (args: any) => {
+            const { path, content: newContent, operation, old_text, expected_revision } = args;
             const op = operation ?? "append";
-            const result = await editNoteChecked(vault, searchIndex, writeFolders, path, (existing) => applyEdit(existing, op, newContent, old_text), expected_revision);
+            // The stamp runs inside apply, so a retry after a concurrent change
+            // stamps the text that is actually written; the last round's report wins.
+            let report = "";
+            const result = await editNoteChecked(vault, searchIndex, writeFolders, path, (existing) => {
+                const stamped = stampFor(path, existing, applyEdit(existing, op, newContent, old_text), args);
+                report = stamped.report;
+                return stamped.content;
+            }, expected_revision);
             if ("refused" in result) return result.refused;
             const revisionLine = result.revision ? `\nRevision: ${result.revision}` : "";
-            return `Note edited (${op}): ${path}${revisionLine}\n[Open in Obsidian](${makeDeepLink(vaultName, path)})`;
+            return withReport(`Note edited (${op}): ${path}${revisionLine}\n[Open in Obsidian](${makeDeepLink(vaultName, path)})`, report);
         },
     });
 

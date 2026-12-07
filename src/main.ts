@@ -19,6 +19,8 @@ import { parsePathNormalization, type PathNormalizationSetting } from "./path-id
 import { declareUtf8Charset } from "./http-charset.js";
 import { dataDirectories } from "./data-dir.js";
 import { loadPlugins, parsePluginPolicy, pluginDirectory, trackToolNames, type PluginPolicy } from "./plugins.js";
+import { parseStampConfig, type StampConfig } from "./stamp.js";
+import { DISPLAY_TIMEZONE } from "./search-format.js";
 
 // Suppress livesync-commonlib logs that expose vault file paths in production.
 // Set LOG_LEVEL=debug to see all library logs during development.
@@ -88,6 +90,14 @@ const ATTACHMENT_UPLOAD_TTL_SECONDS = parsePositiveInt("ATTACHMENT_UPLOAD_TTL_SE
 let ATTACHMENT_EXTENSIONS: Set<string>;
 try {
     ATTACHMENT_EXTENSIONS = parseAttachmentExtensions(process.env.ATTACHMENT_EXTENSIONS);
+} catch (err) {
+    console.error((err as Error).message);
+    process.exit(1);
+}
+// Stamping (fork-only, see stamp.ts): off unless STAMP_FIELDS is set.
+let STAMP: StampConfig | null;
+try {
+    STAMP = parseStampConfig(process.env, process.env.STAMP_TIMEZONE?.trim() || DISPLAY_TIMEZONE);
 } catch (err) {
     console.error((err as Error).message);
     process.exit(1);
@@ -499,7 +509,7 @@ if (AUTH_TOKEN) {
 }
 
 // --- Tools ---
-registerTools(server, vault, searchIndex, VAULT_NAME, READ_ONLY, WRITE_FOLDERS, COUCHDB_URL ? syncBeforeSearch : undefined);
+registerTools(server, vault, searchIndex, VAULT_NAME, READ_ONLY, WRITE_FOLDERS, COUCHDB_URL ? syncBeforeSearch : undefined, STAMP);
 
 if (ATTACHMENTS_ENABLED) {
     const uploadRegistry = new UploadRegistry({ ttlMs: ATTACHMENT_UPLOAD_TTL_SECONDS * 1000 });

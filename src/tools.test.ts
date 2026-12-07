@@ -591,3 +591,101 @@ describe("revisions (expected_revision)", () => {
         assert.match(await tool.execute(tool.parameters.parse({ path: "Raw/a.md", content: "v2", expected_revision: "1-a" }), {}), /allows only create/);
     });
 });
+function captureWith(stamp: any): any[] {
+    const tools: any[] = [];
+    const server = { addTool: (tool: any) => tools.push(tool) };
+    registerTools(server as any, {} as any, {} as any, "vault", false, null, undefined, stamp);
+    return tools;
+}
+
+test("without STAMP_FIELDS write_note and edit_note have no by/mechanical parameters", () => {
+    for (const name of ["write_note", "edit_note"]) {
+        const tool = captureWith(null).find((t) => t.name === name);
+        assert.equal(tool.parameters.shape.by, undefined);
+        assert.equal(tool.parameters.shape.mechanical, undefined);
+    }
+});
+
+test("with STAMP_FIELDS, by is required and limited to the configured values", () => {
+    const stamp = { dateField: "senast_ändrad", byField: "senast_av", byValues: ["desktop", "code-vps"], folders: null, timeZone: "UTC" };
+    for (const name of ["write_note", "edit_note"]) {
+        const tool = captureWith(stamp).find((t) => t.name === name);
+        const base = { path: "a.md", content: "x" };
+        assert.equal(tool.parameters.safeParse(base).success, false, `${name} without by is rejected`);
+        assert.equal(tool.parameters.safeParse({ ...base, by: "other" }).success, false, `${name} with unknown by is rejected`);
+        assert.equal(tool.parameters.safeParse({ ...base, by: "desktop" }).success, true);
+        assert.equal(tool.parameters.safeParse({ ...base, by: "desktop", mechanical: true }).success, true);
+        const firstLine = String(tool.description).split(". ")[0];
+        assert.ok(!firstLine.includes("senast_"), "first sentence unchanged");
+    }
+    const move = captureWith(stamp).find((t) => t.name === "move_note");
+    assert.equal(move.parameters.shape.by, undefined, "move_note never stamps");
+});
+
+describe("stamping with revision-checked writes (fork, ported to v0.14+)", () => {
+    const stamp = { dateField: "senast_ändrad", byField: "senast_av", byValues: ["desktop", "code-vps"] as [string, ...string[]], folders: null, timeZone: "UTC" };
+    const today = new Date().toISOString().slice(0, 10);
+
+    function fakeVault(initial: string) {
+        let content = initial;
+        let rev = 1;
+        const interleave: ((c: string) => string)[] = [];
+        return {
+            get content() { return content; },
+            interleave,
+            readNote: async () => content,
+            readNoteRevision: async () => ({ content, revision: `${rev}-a` }),
+            writeNote: async (_p: string, c: string) => { content = c; rev++; return true; },
+            updateNote: async (_p: string, apply: (c: string) => string, o: any = {}) => {
+                const allowed = o.expectedRevision !== undefined ? 1 : (o.maxAttempts ?? 1);
+                for (let attempt = 1; attempt <= allowed; attempt++) {
+                    const base = `${rev}-a`;
+                    if (o.expectedRevision !== undefined && o.expectedRevision !== base) throw new RevisionMismatchError("a.md", o.expectedRevision, base);
+                    const next = apply(content);
+                    const other = interleave.shift();
+                    if (other) { content = other(content); rev++; }
+                    if (`${rev}-a` === base) { content = next; rev++; return { content, revision: `${rev}-a`, attempts: attempt }; }
+                }
+                throw new UpdateRetriesExhaustedError("a.md", allowed);
+            },
+        };
+    }
+    function setup(vault: any) {
+        const tools: any[] = [];
+        registerTools({ addTool: (t: any) => tools.push(t) } as any, vault, new SearchIndex(), "vault", false, null, undefined, stamp);
+        return (name: string, args: any): Promise<string> => {
+            const tool = tools.find((t) => t.name === name);
+            return tool.execute(tool.parameters.parse(args), {});
+        };
+    }
+
+    it("edit_note stamps the text it finally writes, also after a concurrent change", async () => {
+        const vault = fakeVault("---\nsenast_av: desktop\n---\n- [ ] one\n- [ ] two\n");
+        vault.interleave.push((c) => c.replace("- [ ] two", "- [x] two"));
+        const answer = await setup(vault)("edit_note", { path: "a.md", operation: "replace", old_text: "- [ ] one", content: "- [x] one", by: "code-vps" });
+        assert.match(answer, /^Note edited \(replace\): a\.md\nRevision: 3-a\n\[Open in Obsidian\].*\nStamped: senast_ändrad=\d{4}-\d{2}-\d{2}, senast_av=code-vps\.$/);
+        assert.equal(vault.content, `---\nsenast_av: code-vps\nsenast_ändrad: ${today}\n---\n- [x] one\n- [x] two\n`);
+    });
+
+    it("write_note with expected_revision stamps inside the checked write", async () => {
+        const vault = fakeVault("---\ntitel: x\n---\nold\n");
+        const answer = await setup(vault)("write_note", { path: "a.md", content: "---\ntitel: x\n---\nnew\n", expected_revision: "1-a", by: "desktop" });
+        assert.match(answer, /^Note saved: a\.md\nRevision: 2-a\n.*\nStamped: /);
+        assert.equal(vault.content, `---\ntitel: x\nsenast_ändrad: ${today}\nsenast_av: desktop\n---\nnew\n`);
+    });
+
+    it("write_note without expected_revision stamps, and mechanical leaves the fields", async () => {
+        const vault = fakeVault("---\ntitel: x\n---\nold\n");
+        const call = setup(vault);
+        assert.match(await call("write_note", { path: "a.md", content: "---\ntitel: x\n---\nnew\n", by: "desktop" }), /\nStamped: /);
+        assert.ok(vault.content.includes("senast_av: desktop"));
+        assert.match(await call("edit_note", { path: "a.md", content: "tail", by: "code-vps", mechanical: true }), /\nNot stamped \(mechanical\)\.$/);
+        assert.ok(vault.content.includes("senast_av: desktop"), "mechanical keeps the previous by");
+    });
+
+    it("a stale expected_revision still writes nothing when stamping is on", async () => {
+        const vault = fakeVault("---\ntitel: x\n---\nold\n");
+        assert.match(await setup(vault)("edit_note", { path: "a.md", content: "x", expected_revision: "9-a", by: "desktop" }), /^Revision mismatch/);
+        assert.equal(vault.content, "---\ntitel: x\n---\nold\n");
+    });
+});
