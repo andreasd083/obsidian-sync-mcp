@@ -251,8 +251,8 @@ describe("E2E: search_notes", () => {
     it("says so on zero hits and rejects an empty query", async () => {
         const none = await callTool("search_notes", { terms: ["no-such-phrase"] });
         assert.equal(none.split("\n")[1], 'No notes match "no-such-phrase".');
-        assert.equal(await callTool("search_notes", {}), "Give at least one term.");
-        assert.equal(await callTool("search_notes", { terms: ["  "] }), "Give at least one term.");
+        assert.equal(await callTool("search_notes", {}), "Give at least one term, or a regex.");
+        assert.equal(await callTool("search_notes", { terms: ["  "] }), "Give at least one term, or a regex.");
     });
 });
 
