@@ -698,3 +698,34 @@ test("a missing or unknown by gives an error that says what to send", () => {
     const bad = tool.parameters.safeParse({ path: "a.md", content: "x", by: "nobody" });
     assert.match(bad.error.issues[0].message, /^Unknown value "nobody"/);
 });
+
+describe("stamping keeps upstream's refusals (fork)", () => {
+    const stamp = { dateField: "senast_ändrad", byField: "senast_av", byValues: ["desktop"] as [string, ...string[]], folders: null, timeZone: "UTC" };
+    it("a path outside WRITE_FOLDERS or with a backslash is refused without reading or writing", async () => {
+        const root = await mkdtemp(join(tmpdir(), "tools-stamp-scope-"));
+        try {
+            const vault = new LocalVault(root);
+            await vault.writeNote("MCP/a.md", "---\nx: 1\n---\na\n");
+            let reads = 0;
+            const counting = Object.create(vault, { readNote: { value: async (p: string) => { reads++; return vault.readNote(p); } } });
+            const tools: any[] = [];
+            registerTools({ addTool: (t: any) => tools.push(t) } as any, counting, new SearchIndex(), "vault", false, parseWriteFolders("MCP,Raw:create"), undefined, stamp);
+            const call = async (name: string, args: any): Promise<string> => {
+                const tool = tools.find((t) => t.name === name);
+                try {
+                    return await tool.execute(tool.parameters.parse(args), {});
+                } catch (err) {
+                    return (err as Error).message;
+                }
+            };
+            assert.match(await call("write_note", { path: "Other/b.md", content: "x", by: "desktop" }), /outside the writable folders|Write access denied|not allowed/i);
+            assert.equal(reads, 0, "a denied write_note does not read the note first");
+            assert.match(await call("write_note", { path: "MCP\\x.md", content: "x", by: "desktop" }), /use '\/' to separate folders/);
+            assert.match(await call("edit_note", { path: "MCP\\a.md", content: "more", by: "desktop" }), /use '\/' to separate folders/);
+            assert.deepEqual((await readdir(root)).filter((n) => n.includes("\\")), []);
+            assert.equal(await vault.readNote("MCP/a.md"), "---\nx: 1\n---\na\n");
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+});

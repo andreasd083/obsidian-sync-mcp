@@ -384,6 +384,11 @@ export function registerTools(
             }
             // The stamp compares with the note's current text to keep fields the call
             // itself changed; the write that follows keeps upstream's revision check.
+            // Refuse before reading, so a denied path answers exactly as upstream.
+            if (stamp) {
+                const choice = chooseWriteMode(path, writeFolders);
+                if ("denied" in choice) return choice.denied;
+            }
             const existing = stamp ? await vault.readNote(path) : null;
             const { content, report } = stampFor(path, existing, args.content, args);
             const refused = await writeNoteChecked(vault, searchIndex, writeFolders, path, content);
