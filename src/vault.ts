@@ -178,6 +178,8 @@ export class Vault implements VaultBackend {
         this.pathNormalizationVersion = pathIdentity.version;
         if (pathIdentity.notice) console.warn(pathIdentity.notice);
         else if (pathIdentity.version === 1) console.log("Vault uses Unicode NFC path identity (nfc-path-identity-v1).");
+        // Fork (mittnav): say so for legacy too, so the startup log always shows what was detected.
+        else console.log("Vault uses legacy path identity (no nfc-path-identity-v1 declared).");
         this.manipulator = new DirectFileManipulator(this.options(this.obfuscatePathsEffective));
         await this.awaitManipulatorReady();
         await this.reconcileObfuscation();
