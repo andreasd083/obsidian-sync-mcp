@@ -90,14 +90,17 @@ Text`;
         // "----" doesn't close it, so it is part of the (then invalid) YAML.
         const dashes = parseFrontmatterAndLinks("---\ntitle: a\n----\n---\n[[Body]]");
         assert.deepEqual(dashes.links, ["Body"]);
-        assert.ok(dashes.frontmatterError);
+        // Fork (mittnav): invalid YAML is read line by line instead of ignored.
+        assert.ok(dashes.frontmatterLenient);
+        assert.equal(dashes.frontmatterError, undefined);
     });
 
-    it("says why frontmatter that isn't valid YAML was ignored", () => {
+    it("says why frontmatter that isn't valid YAML was read leniently (fork)", () => {
         // \U starts an escape in double quotes, so a Windows path there is invalid YAML.
         const result = parseFrontmatterAndLinks('---\npath: "C:\\Users\\me"\ntags: [a]\n---\nBody');
-        assert.deepEqual(result.tags, []);
-        assert.match(result.frontmatterError ?? "", /escape/i);
+        assert.deepEqual(result.tags, ["a"]);
+        assert.match(result.frontmatterLenient ?? "", /escape/i);
+        assert.equal(result.frontmatterError, undefined);
         assert.equal(parseFrontmatterAndLinks("---\npath: 'C:\\Users\\me'\n---\n").frontmatter.path, "C:\\Users\\me");
     });
 
@@ -138,10 +141,48 @@ Text`;
         assert.equal(fm.map, "k: v");
     });
 
-    it("ignores frontmatter that isn't valid YAML, as Obsidian does", () => {
+    it("reads frontmatter that isn't valid YAML line by line, as v0.9.0 did (fork)", () => {
         const result = parseFrontmatterAndLinks(`---\ntitle: "a" and "b"\ntags: ["alpha', it's]\n---\nBody #real`);
-        assert.deepEqual(result.frontmatter, {});
-        assert.deepEqual(result.tags, ["real"]);
+        assert.deepEqual(result.frontmatter, { title: '"a" and "b"', tags: `["alpha', it's]` });
+        assert.deepEqual(result.tags, [`"alpha'`, "it's", "real"]);
+    });
+
+    describe("lenient fallback for invalid YAML (fork, mittnav)", () => {
+        const note = [
+            "---",
+            "skapad: 2026-10-07",
+            "senast_av: code-vps",
+            "sammanfattning: VPS:ens SSH-värdnycklar, och skyddet sedan u178: larm vid byte",
+            "nästa_steg: K frågar: vill du driftsätta?",
+            "tags: [uppdrag, mittnav, till-k]",
+            "---",
+            "Body #inline",
+        ].join("\n");
+
+        it("keeps every property and tag when a value has an unquoted ': '", () => {
+            const r = parseFrontmatterAndLinks(note);
+            assert.ok(r.frontmatterLenient, "the YAML error is kept for the log");
+            assert.equal(r.frontmatterError, undefined);
+            assert.equal(r.frontmatter["sammanfattning"], "VPS:ens SSH-värdnycklar, och skyddet sedan u178: larm vid byte");
+            assert.equal(r.frontmatter["nästa_steg"], "K frågar: vill du driftsätta?");
+            assert.equal(r.frontmatter["senast_av"], "code-vps");
+            assert.deepEqual(r.tags, ["uppdrag", "mittnav", "till-k", "inline"]);
+        });
+
+        it("reads a tags list after an invalid line", () => {
+            const r = parseFrontmatterAndLinks("---\nämne: a: b\ntags:\n  - uppdrag\n  - till-d\nstatus: öppen\n---\n");
+            assert.deepEqual(r.tags, ["uppdrag", "till-d"]);
+            assert.equal(r.frontmatter["status"], "öppen");
+        });
+
+        it("still reads valid YAML strictly, as upstream", () => {
+            const r = parseFrontmatterAndLinks('---\ntitle: "quoted: value"\ntags:\n  - "a"\n  - b\nlist: [x, y]\n---\n');
+            assert.equal(r.frontmatterLenient, undefined);
+            assert.equal(r.frontmatterError, undefined);
+            assert.equal(r.frontmatter["title"], "quoted: value", "unquoted by YAML, not kept as written");
+            assert.equal(r.frontmatter["list"], "x, y");
+            assert.deepEqual(r.tags, ["a", "b"]);
+        });
     });
 
     it("parses inline #tags", () => {

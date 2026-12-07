@@ -13,7 +13,7 @@ import { SUPPORTED_ATTACHMENT_EXTENSIONS, isValidAttachmentPath } from "./attach
  * attachment extensions are part of it because they decide which link targets
  * count.
  */
-export const PARSER_VERSION = `4:${SUPPORTED_ATTACHMENT_EXTENSIONS.join(",")}`;
+export const PARSER_VERSION = `4-mittnav1:${SUPPORTED_ATTACHMENT_EXTENSIONS.join(",")}`;
 
 export interface NoteMetadata {
     frontmatter: Record<string, string>;
@@ -21,6 +21,11 @@ export interface NoteMetadata {
     links: string[];
     /** Why the frontmatter was ignored, when it isn't valid YAML. */
     frontmatterError?: string;
+    /**
+     * Fork (mittnav): the frontmatter isn't valid YAML and was read line by
+     * line as before v0.13 instead of being ignored; the YAML error.
+     */
+    frontmatterLenient?: string;
 }
 
 // Frontmatter: a "---" first line up to the next line that is just "---".
@@ -73,7 +78,13 @@ export function parseFrontmatterAndLinks(content: string): NoteMetadata {
     const yaml = fm?.[1] ?? "";
     const body = fm ? content.slice(fm[0].length) : content;
 
-    const { frontmatter, tags: yamlTags, error } = readFrontmatter(yaml);
+    const strict = readFrontmatter(yaml);
+    // Fork (mittnav): frontmatter that isn't valid YAML (typically an unquoted
+    // ": " inside a value) is read line by line as v0.9.0 did, not ignored, so
+    // properties and tags of such notes keep working. Valid YAML is unchanged.
+    const lenient = strict.error !== undefined ? readFrontmatterLenient(yaml) : null;
+    const { frontmatter, tags: yamlTags } = lenient ?? strict;
+    const error = lenient ? undefined : strict.error;
     const { text, links } = readBody(body);
     const tags = new Set(yamlTags);
     // Wikilinks in properties (related: "[[Note]]") count too.
@@ -86,7 +97,45 @@ export function parseFrontmatterAndLinks(content: string): NoteMetadata {
     }
     const metadata: NoteMetadata = { frontmatter, tags: [...tags], links: [...new Set(links)] };
     if (error) metadata.frontmatterError = error;
+    if (lenient) metadata.frontmatterLenient = strict.error;
     return metadata;
+}
+
+/**
+ * Fork (mittnav): the line-based frontmatter reader of v0.9.0, used only when
+ * the frontmatter isn't valid YAML. `key: value` lines (value as written, not
+ * unquoted), and tags from `tags: a, b`, `tags: [a, b]` or a `tags:` list of
+ * `- tag` lines.
+ */
+export function readFrontmatterLenient(yaml: string): { frontmatter: Record<string, string>; tags: string[] } {
+    const frontmatter: Record<string, string> = {};
+    const tags = new Set<string>();
+    let inTagsList = false;
+    for (const line of yaml.split("\n")) {
+        if (inTagsList) {
+            const listItem = line.match(/^\s+-\s+(.+)/);
+            if (listItem) {
+                const trimmed = listItem[1].trim();
+                if (trimmed) tags.add(trimmed);
+                continue;
+            }
+            inTagsList = false;
+        }
+        const match = line.match(/^([\p{L}\p{N}_][\p{L}\p{M}\p{N}_-]*)\s*:\s*(.+)/u);
+        if (match) frontmatter[match[1]] = match[2].trim();
+        if (/^tags\s*:/.test(line)) {
+            const value = line.replace(/^tags\s*:\s*/, "").trim();
+            if (value) {
+                for (const t of value.replace(/[[\]]/g, "").split(",")) {
+                    const trimmed = t.trim();
+                    if (trimmed) tags.add(trimmed);
+                }
+            } else {
+                inTagsList = true;
+            }
+        }
+    }
+    return { frontmatter, tags: [...tags] };
 }
 
 /**

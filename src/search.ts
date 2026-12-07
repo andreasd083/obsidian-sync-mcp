@@ -212,6 +212,9 @@ export class SearchIndex {
         if (parsed.frontmatterError) {
             console.warn(`Frontmatter of ${path} is not valid YAML, so its properties and tags are ignored: ${parsed.frontmatterError}`);
         }
+        if (parsed.frontmatterLenient) {
+            console.warn(`Frontmatter of ${path} is not valid YAML (${parsed.frontmatterLenient}); read line by line as before v0.13 (fork).`);
+        }
         const title = parsed.frontmatter["title"];
         if (typeof title === "string" && title.trim().length > 0) {
             this.titles.set(path, title.trim());
