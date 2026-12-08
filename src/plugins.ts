@@ -15,7 +15,9 @@
  * the vault only through `ctx.vault`, whose writes go through the built-in
  * tools' own write paths in tools.ts (READ_ONLY, WRITE_FOLDERS with its
  * create / update / delete permissions, the same answers, the search index
- * kept current).
+ * kept current). In CouchDB mode `ctx.vault` also has `onNoteChange` and
+ * `onResync`, which pass on what the server's change feed reports (see
+ * NoteChangeFeed); in local mode they are absent.
  *
  * Trust: a plugin runs in this process with this process's rights. The
  * context gives it no way around the checks above, but nothing stops a
@@ -62,7 +64,35 @@ export interface PluginVault {
     deleteNote(path: string): Promise<void>;
     /** Never replaces a note at `to`. */
     moveNote(from: string, to: string): Promise<void>;
+    /**
+     * CouchDB mode only; absent in local mode, where a plugin has to poll.
+     * Calls `listener` after the server has indexed a change to a note, from
+     * the live change feed or from a catch-up (at startup, before a search),
+     * with the note's path and whether it was deleted. The note itself is not
+     * passed: read it through this vault. Calls come after the index is
+     * updated and never hold it up; one change can be reported more than once
+     * (by the feed and by a catch-up), so compare revisions. A listener that
+     * throws or rejects is logged and keeps getting calls. Works during setup
+     * and later; returns a function that stops the calls.
+     */
+    onNoteChange?(listener: NoteChangeListener): () => void;
+    /**
+     * CouchDB mode only, like onNoteChange. Calls `listener` when a catch-up
+     * from the start of the change feed has finished (at startup, or when a
+     * catch-up failed and was redone from the start). Such a pass reports no
+     * single notes: any note may have changed or gone, so re-read what you
+     * keep. Same rules as onNoteChange.
+     */
+    onResync?(listener: ResyncListener): () => void;
 }
+
+/** What onNoteChange reports about a note. */
+export interface NoteChange {
+    /** The note is gone; otherwise it was created or changed. */
+    readonly deleted: boolean;
+}
+export type NoteChangeListener = (path: string, change: NoteChange) => void | Promise<void>;
+export type ResyncListener = () => void | Promise<void>;
 
 export interface PluginTool {
     name: string;
@@ -206,13 +236,65 @@ export function trackToolNames(server: ToolServer): Set<string> {
 }
 
 /**
+ * Passes the server's note changes on to plugins (CouchDB mode). main.ts
+ * creates one when it watches the change feed and calls `noteChanged` after
+ * each change it has indexed, and `resynced` after a catch-up from the start
+ * of the feed, which reports no single notes. Each listener runs later, in a
+ * promise job, so it never holds up the index; what it throws or rejects
+ * with is logged under the plugin's name and never reaches the caller.
+ */
+export class NoteChangeFeed {
+    private readonly noteListeners = new Set<{ listener: NoteChangeListener; label: string }>();
+    private readonly resyncListeners = new Set<{ listener: ResyncListener; label: string }>();
+
+    constructor(private readonly logError: (message: string) => void = (m) => console.error(m)) {}
+
+    /** How many listeners there are, of both kinds. */
+    get size(): number {
+        return this.noteListeners.size + this.resyncListeners.size;
+    }
+
+    onNoteChange(listener: NoteChangeListener, label: string): () => void {
+        return this.subscribe(this.noteListeners, listener, label, "onNoteChange");
+    }
+
+    onResync(listener: ResyncListener, label: string): () => void {
+        return this.subscribe(this.resyncListeners, listener, label, "onResync");
+    }
+
+    noteChanged(path: string, deleted: boolean): void {
+        if (this.noteListeners.size === 0) return;
+        const change: NoteChange = Object.freeze({ deleted });
+        for (const entry of this.noteListeners) this.run(entry.label, "onNoteChange", () => entry.listener(path, change));
+    }
+
+    resynced(): void {
+        for (const entry of this.resyncListeners) this.run(entry.label, "onResync", () => entry.listener());
+    }
+
+    private subscribe<L>(set: Set<{ listener: L; label: string }>, listener: L, label: string, method: string): () => void {
+        if (typeof listener !== "function") throw new Error(`${label}: ${method} needs a function, got ${kindOf(listener)}.`);
+        const entry = { listener, label };
+        set.add(entry);
+        return () => { set.delete(entry); };
+    }
+
+    private run(label: string, method: string, call: () => unknown): void {
+        // No paths in the log: production logs leave vault paths out.
+        Promise.resolve()
+            .then(call)
+            .catch((err) => this.logError(`[${label}] ${method} listener failed: ${describeThrown(err)}`));
+    }
+}
+
+/**
  * The vault as a plugin sees it, frozen: every write goes through the
  * built-in tools' write paths (tools.ts), so it passes the same checks and is
  * refused with the same answer. Values that aren't strings are refused first:
  * the folder check would call a String subclass's own methods, and a note
  * can't be saved as "undefined".
  */
-export function guardedVault(vault: VaultBackend, searchIndex: SearchIndex, writeFolders: WriteScope, readOnly: boolean): PluginVault {
+export function guardedVault(vault: VaultBackend, searchIndex: SearchIndex, writeFolders: WriteScope, readOnly: boolean, changes?: { feed: NoteChangeFeed; label: string }): PluginVault {
     const refuse = (message: string | null) => {
         if (message !== null) throw new PluginWriteError(message);
     };
@@ -220,7 +302,15 @@ export function guardedVault(vault: VaultBackend, searchIndex: SearchIndex, writ
         if (typeof value !== "string") refuse(`${method}: ${field} must be a string, got ${kindOf(value)}. Nothing was written.`);
     };
     const writable = () => refuse(readOnly ? READ_ONLY_MESSAGE : null);
+    // Only with a change feed: a plugin tells CouchDB mode from local mode by whether they exist.
+    const watching: Pick<PluginVault, "onNoteChange" | "onResync"> = changes
+        ? {
+            onNoteChange: (listener) => changes.feed.onNoteChange(listener, changes.label),
+            onResync: (listener) => changes.feed.onResync(listener, changes.label),
+        }
+        : {};
     return Object.freeze<PluginVault>({
+        ...watching,
         readNote: (path) => vault.readNote(path),
         getMetadata: (path) => vault.getMetadata(path),
         async listNotes(folder) {
@@ -354,6 +444,8 @@ export interface LoadOptions {
     vaultName: string;
     readOnly: boolean;
     writeFolders: WriteScope;
+    /** CouchDB mode: the server's note changes, offered to plugins as ctx.vault.onNoteChange and onResync. Unset: neither exists. */
+    noteChanges?: NoteChangeFeed;
     /** Local mode: the vault directory, which must not hold the plugin directory or any plugin's code. Unset or empty: none. */
     vaultPath?: string;
     /** How long a plugin's import and its setup may each take; default PLUGIN_SETUP_TIMEOUT_MS. */
@@ -428,7 +520,8 @@ export async function loadPlugins(dir: string, policy: PluginPolicy, options: Lo
     }
     for (const { name, file, target } of selected) {
         // Each plugin gets its own vault object, so one can't change what another calls.
-        const vault = guardedVault(options.vault, options.searchIndex, options.writeFolders, options.readOnly);
+        const changes = options.noteChanges ? { feed: options.noteChanges, label: file } : undefined;
+        const vault = guardedVault(options.vault, options.searchIndex, options.writeFolders, options.readOnly, changes);
         // The deadline can't interrupt a synchronous loop; this line says which plugin it is in.
         console.log(`Plugin loading: ${name} (${file} -> ${target})`);
         await loadPlugin(target, vault, options, file);

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Features
+- **Plugins can follow note changes (CouchDB mode).** `ctx.vault.onNoteChange(listener)` is called with a note's path and `{ deleted }` after the server has indexed a change from the change feed or a catch-up, and `onResync(listener)` after a catch-up from the start of the feed, which reports no single notes. The note's text isn't passed; read it through `ctx.vault`. Listeners never hold up indexing, and their errors are logged. In local mode both are absent, so a plugin knows to poll.
+
 ## 0.15.0
 
 ### Features

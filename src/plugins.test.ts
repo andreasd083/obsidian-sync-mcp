@@ -12,7 +12,7 @@ import { registerAttachmentTools } from "./attachment-tools.js";
 import { SUPPORTED_ATTACHMENT_EXTENSIONS } from "./attachment-path.js";
 import { UploadRegistry } from "./uploads.js";
 import { UpdateRetriesExhaustedError } from "./vault-backend.js";
-import { BUILT_IN_TOOL_NAMES, guardedVault, loadPlugins, parsePluginPolicy, pluginDirectory, PluginWriteError, trackToolNames, type PluginPolicy } from "./plugins.js";
+import { BUILT_IN_TOOL_NAMES, guardedVault, loadPlugins, NoteChangeFeed, parsePluginPolicy, pluginDirectory, PluginWriteError, trackToolNames, type PluginPolicy } from "./plugins.js";
 
 // The example plugin: one tool per vault call, so every guard can be reached from a tool.
 const EXAMPLE = `
@@ -585,6 +585,111 @@ function recordingBackend(revisions = true, text = "start") {
     }
     return { backend, writes };
 }
+
+describe("note changes for plugins (CouchDB mode)", () => {
+    let dir: string;
+    before(async () => { dir = await mkdtemp(join(tmpdir(), "plugin-changes-")); });
+    after(async () => { await rm(dir, { recursive: true, force: true }); });
+
+    /** Load `files` with a change feed (as main.ts makes in CouchDB mode) or without one (local mode). */
+    async function load(files: Record<string, string>, withFeed: boolean) {
+        const pluginDir = await mkdtemp(join(dir, "p-"));
+        for (const [name, code] of Object.entries(files)) await writeFile(join(pluginDir, name), code);
+        const vault = new LocalVault(await mkdtemp(join(dir, "v-")));
+        const server = { addTool: () => {} };
+        const errors: string[] = [];
+        const noteChanges = withFeed ? new NoteChangeFeed((m) => errors.push(m)) : undefined;
+        await loadPlugins(pluginDir, { kind: "all" }, { server, toolNames: trackToolNames(server), vault, searchIndex: new SearchIndex(), vaultName: "vault", readOnly: false, writeFolders: null, noteChanges });
+        return { feed: noteChanges, errors };
+    }
+    /** Let the listeners' promise jobs run. */
+    const settle = () => new Promise((r) => setImmediate(r));
+    const g = globalThis as any;
+
+    // Records what it gets in globalThis[key], subscribing during setup.
+    const recorder = (key: string) => `export default (ctx) => {
+        const seen = globalThis[${JSON.stringify(key)}] = { keys: Object.keys(ctx.vault).sort(), changes: [], resyncs: 0 };
+        if (typeof ctx.vault.onNoteChange !== "function") return;
+        ctx.vault.onNoteChange((path, change) => { seen.changes.push([path, change.deleted, Object.isFrozen(change)]); });
+        ctx.vault.onResync(() => { seen.resyncs++; });
+    };`;
+
+    it("local mode: ctx.vault has no onNoteChange or onResync, so a plugin knows to poll", async () => {
+        await load({ "rec.mjs": recorder("recLocal") }, false);
+        assert.ok(!g.recLocal.keys.includes("onNoteChange"));
+        assert.ok(!g.recLocal.keys.includes("onResync"));
+    });
+
+    it("passes each change on with its path and whether it was deleted, after the caller has returned", async () => {
+        const { feed } = await load({ "rec.mjs": recorder("recFeed") }, true);
+        assert.ok(g.recFeed.keys.includes("onNoteChange") && g.recFeed.keys.includes("onResync"));
+        feed!.noteChanged("a.md", false);
+        feed!.noteChanged("b.md", true);
+        assert.deepEqual(g.recFeed.changes, [], "nothing runs while the index update is still going");
+        await settle();
+        assert.deepEqual(g.recFeed.changes, [["a.md", false, true], ["b.md", true, true]]);
+        feed!.resynced();
+        await settle();
+        assert.equal(g.recFeed.resyncs, 1);
+    });
+
+    it("a listener that throws or rejects is logged under its plugin's name, the caller never sees it, and the others still run", async () => {
+        const bad = `export default (ctx) => {
+            ctx.vault.onNoteChange(() => { throw new Error("sync boom"); });
+            ctx.vault.onNoteChange(async () => { throw new Error("async boom"); });
+            ctx.vault.onResync(() => { throw "resync boom"; });
+        };`;
+        const { feed, errors } = await load({ "a-bad.mjs": bad, "b-rec.mjs": recorder("recAfterBad") }, true);
+        assert.doesNotThrow(() => feed!.noteChanged("x.md", false));
+        assert.doesNotThrow(() => feed!.resynced());
+        await settle();
+        assert.deepEqual(g.recAfterBad.changes, [["x.md", false, true]]);
+        assert.equal(g.recAfterBad.resyncs, 1);
+        assert.deepEqual(errors.sort(), [
+            "[a-bad.mjs] onNoteChange listener failed: async boom",
+            "[a-bad.mjs] onNoteChange listener failed: sync boom",
+            "[a-bad.mjs] onResync listener failed: resync boom",
+        ]);
+        assert.ok(errors.every((e) => !e.includes("x.md")), "the log carries no vault path");
+    });
+
+    it("the returned function stops the calls; a listener that isn't a function is refused", async () => {
+        const plugin = `export default (ctx) => {
+            const seen = globalThis.recStop = { n: 0, refused: [] };
+            const stop = ctx.vault.onNoteChange(() => { seen.n++; });
+            globalThis.recStopFn = stop;
+            for (const bad of [undefined, "x", {}]) {
+                try { ctx.vault.onNoteChange(bad); } catch (err) { seen.refused.push(err.message); }
+            }
+        };`;
+        const { feed } = await load({ "stop.mjs": plugin }, true);
+        assert.deepEqual(g.recStop.refused, [
+            "stop.mjs: onNoteChange needs a function, got undefined.",
+            "stop.mjs: onNoteChange needs a function, got a string.",
+            "stop.mjs: onNoteChange needs a function, got an object.",
+        ]);
+        feed!.noteChanged("a.md", false);
+        await settle();
+        assert.equal(g.recStop.n, 1);
+        g.recStopFn();
+        feed!.noteChanged("a.md", false);
+        await settle();
+        assert.equal(g.recStop.n, 1);
+        assert.equal(feed!.size, 0);
+    });
+
+    it("listening works after setup too, unlike addTool", async () => {
+        const plugin = `export default (ctx) => {
+            const seen = globalThis.recLate = { changes: [] };
+            setImmediate(() => ctx.vault.onNoteChange((path) => { seen.changes.push(path); }));
+        };`;
+        const { feed } = await load({ "late.mjs": plugin }, true);
+        await settle();
+        feed!.noteChanged("late.md", false);
+        await settle();
+        assert.deepEqual(g.recLate.changes, ["late.md"]);
+    });
+});
 
 describe("ctx.vault refuses values that aren't strings", () => {
     // A String subclass with its own replace(): the folder check would see "MCP/x.md".

@@ -18,7 +18,7 @@ import { redactCredentials, describeError, describeLogMessage } from "./redact.j
 import { parsePathNormalization, type PathNormalizationSetting } from "./path-identity-config.js";
 import { declareUtf8Charset } from "./http-charset.js";
 import { dataDirectories } from "./data-dir.js";
-import { loadPlugins, parsePluginPolicy, pluginDirectory, trackToolNames, type PluginPolicy } from "./plugins.js";
+import { loadPlugins, NoteChangeFeed, parsePluginPolicy, pluginDirectory, trackToolNames, type PluginPolicy } from "./plugins.js";
 import { parseStampConfig, type StampConfig } from "./stamp.js";
 import { DISPLAY_TIMEZONE } from "./search-format.js";
 
@@ -218,6 +218,12 @@ const onAttachmentChange: AttachmentChangeCallback | undefined = ATTACHMENTS_ENA
     }
     : undefined;
 
+// Note changes for plugins (ctx.vault.onNoteChange / onResync): CouchDB mode
+// only, where the change feed reports them. Each is passed on after the index
+// has it. A pass from sequence zero reports every note, so it is passed on as
+// one resync instead, once it has finished.
+const noteChanges = PLUGINS.kind !== "off" && COUCHDB_URL && vault.watchChanges ? new NoteChangeFeed() : undefined;
+
 // Sync metadata in background (server starts immediately)
 async function rebuildIndex() {
     const start = performance.now();
@@ -257,6 +263,7 @@ async function rebuildIndex() {
             if (content !== null) seen.add(path); else seen.delete(path);
             // content === "" is an empty-but-present note: index it, don't drop it.
             applyIndexChange(searchIndex, path, content, mtime);
+            if (!fromZero) noteChanges?.noteChanged(path, content === null);
         };
         try {
             const newSince = await vault.catchUp(since, countingCallback, onBatch, undefined, countingAttachment);
@@ -283,6 +290,7 @@ async function rebuildIndex() {
         if (fromZero) {
             pruneGhosts(searchIndex, preexisting, seen);
             if (countingAttachment) pruneGhosts({ remove: (p) => searchIndex.removeAttachment(p) }, preexistingAttachments, seenAttachments);
+            noteChanges?.resynced();
         }
         if (changes > 0) {
             console.log(`Search index synced: ${changes} changes in ${((performance.now() - start) / 1000).toFixed(1)}s (${searchIndex.size} notes).`);
@@ -347,16 +355,22 @@ async function syncBeforeSearch(): Promise<{ unreadable: number; error?: string 
     if (!(COUCHDB_URL && vault.catchUp) || searchIndex.state !== "ready") return { unreadable: 0 };
     const run = async () => {
         const stats = { unreadable: 0 };
+        const since = searchIndex.since || "0";
+        const fromZero = since === "0";
         try {
             const newSince = await vault.catchUp!(
-                searchIndex.since || "0",
-                (path, content, mtime) => applyIndexChange(searchIndex, path, content, mtime),
+                since,
+                (path, content, mtime) => {
+                    applyIndexChange(searchIndex, path, content, mtime);
+                    if (!fromZero) noteChanges?.noteChanged(path, content === null);
+                },
                 undefined,
                 stats,
                 onAttachmentChange,
             );
             searchIndex.since = newSince;
             searchIndex.lastSyncAt = Date.now();
+            if (fromZero) noteChanges?.resynced();
             return { unreadable: stats.unreadable };
         } catch (err) {
             // Log the detail (credentials redacted) server-side; the status line
@@ -429,6 +443,7 @@ function startCouchDbWatcher() {
         if (debugLogging) console.log(`[debug] CouchDB ${content === null ? "delete" : "change"}: ${path}`);
         // content === "" is an empty-but-present note: index it, don't drop it.
         applyIndexChange(searchIndex, path, content, mtime);
+        noteChanges?.noteChanged(path, content === null);
         if (seq) {
             searchIndex.since = String(seq);
             searchIndex.lastSyncAt = Date.now();
@@ -557,7 +572,7 @@ if (PLUGINS.kind !== "off") {
     try {
         // No plugins from the /tmp fallback data directory (pluginDirectory refuses it).
         const pluginDir = pluginDirectory(process.env.PLUGIN_DIR, pluginDataDir);
-        const loaded = await loadPlugins(pluginDir, PLUGINS, { server, toolNames, vault, searchIndex, vaultName: VAULT_NAME, readOnly: READ_ONLY, writeFolders: WRITE_FOLDERS, vaultPath: VAULT_PATH });
+        const loaded = await loadPlugins(pluginDir, PLUGINS, { server, toolNames, vault, searchIndex, vaultName: VAULT_NAME, readOnly: READ_ONLY, writeFolders: WRITE_FOLDERS, vaultPath: VAULT_PATH, noteChanges });
         if (loaded.length === 0) console.log(`Plugins: none found in ${pluginDir}.`);
     } catch (err) {
         console.error(`Plugins: ${(err as Error).message}`);

@@ -158,7 +158,7 @@ Agent connects → /oauth/authorize → password page → /oauth/approve
 | `move_note` | vault | vault + index |
 | `delete_note` | — | vault + index |
 
-Plugins (`src/plugins.ts`, off unless `PLUGINS` is set) add more tools at startup, after the built-in ones, never under a built-in tool's name. Their vault access goes through a guarded wrapper that refuses non-string paths and content, applies `READ_ONLY`, and then calls the same functions the built-in write tools call (`writeNoteChecked`, `editNoteChecked`, `deleteNoteChecked`, `moveNoteChecked` in `tools.ts`), so the `WRITE_FOLDERS` checks, retry budget and answers are one code path.
+Plugins (`src/plugins.ts`, off unless `PLUGINS` is set) add more tools at startup, after the built-in ones, never under a built-in tool's name. Their vault access goes through a guarded wrapper that refuses non-string paths and content, applies `READ_ONLY`, and then calls the same functions the built-in write tools call (`writeNoteChecked`, `editNoteChecked`, `deleteNoteChecked`, `moveNoteChecked` in `tools.ts`), so the `WRITE_FOLDERS` checks, retry budget and answers are one code path. In CouchDB mode the guarded vault also offers `onNoteChange` and `onResync`: `main.ts` hands a `NoteChangeFeed` (`plugins.ts`) every note change after it has applied it to the search index (live watcher and incremental catch-ups), and one resync signal after a catch-up from sequence zero instead of its per-note changes. Listeners run in a promise job, with their errors logged, so they never delay or break indexing. Local mode has no feed, and the two methods are absent.
 
 ## Build (`tsup.config.ts`)
 
