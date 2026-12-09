@@ -74,6 +74,26 @@ describe("local mode: NoteChangeFeed from the directory watcher", () => {
         }
     });
 
+    it("reports the server's delete and move: a deletion at the source, a change at the destination", async () => {
+        const t = await setup();
+        try {
+            await t.vault.writeNote("d.md", "d");
+            await until(() => t.events.length >= 1);
+            assert.equal(await t.vault.deleteNote("d.md"), true);
+            await until(() => t.events.at(-1)?.deleted === true);
+            assert.deepEqual(t.events.at(-1), { path: "d.md", deleted: true, indexed: true });
+
+            await t.vault.writeNote("m.md", "m");
+            await until(() => t.events.some((e) => e.path === "m.md"));
+            const from = t.events.length;
+            assert.equal(await t.vault.moveNote("m.md", "sub/m2.md"), true);
+            await until(() => t.events.slice(from).some((e) => e.path === "m.md" && e.deleted) && t.events.slice(from).some((e) => e.path === "sub/m2.md" && !e.deleted));
+            assert.ok(t.events.slice(from).every((e) => e.indexed));
+        } finally {
+            await t.close();
+        }
+    });
+
     it("ignores notes in dot-folders and non-note files", async () => {
         const t = await setup();
         try {
