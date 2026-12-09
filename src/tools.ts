@@ -50,7 +50,22 @@ export const EDIT_MAX_ATTEMPTS = 10;
 export const EDIT_MIN_RETRY_MS = 3000;
 
 export const NO_REVISIONS_MESSAGE =
-    "expected_revision needs CouchDB mode: this vault has no revisions. Nothing was written.";
+    "expected_revision needs CouchDB mode: in local mode (VAULT_PATH) a revision only tells versions apart for reading, and no write can be made conditional on it. Nothing was written.";
+
+/**
+ * Local mode, after a write: the note's revision, if what is on disk now is
+ * exactly `written` (else another writer got in, and its revision would name
+ * other text). Undefined then, and on a backend without revisions.
+ */
+async function revisionAfterWrite(vault: VaultBackend, path: string, written: string): Promise<string | undefined> {
+    if (!vault.readNoteRevision) return undefined;
+    try {
+        const r = await vault.readNoteRevision(path);
+        return r && r.content === written ? r.revision : undefined;
+    } catch {
+        return undefined;
+    }
+}
 
 /** An edit that can't be applied to the note's current text. */
 class EditRefused extends Error {}
@@ -201,7 +216,7 @@ export async function editNoteChecked(
     }
     if (!ok) return { refused: `Failed to edit note: ${path}` };
     searchIndex.update(path, content, Date.now());
-    return { content };
+    return { content, revision: await revisionAfterWrite(vault, path, content) };
 }
 
 /** delete_note's write path, shared with plugins. Returns null when deleted, else the answer to give. */
@@ -331,7 +346,7 @@ export function registerTools(
     server.addTool({
         name: "read_note",
         description:
-            "Read the content of a note from the Obsidian vault. Returns the markdown content and a deep link to open it in Obsidian; in CouchDB mode also the note's revision, which write_note and edit_note accept as expected_revision.",
+            "Read the content of a note from the Obsidian vault. Returns the markdown content, a deep link to open it in Obsidian, and the note's revision; in CouchDB mode write_note and edit_note accept that revision as expected_revision.",
         _meta: { "anthropic/maxResultSizeChars": READ_NOTE_MAX_RESULT_SIZE_CHARS },
         parameters: z.object({
             path: z.string().describe("Vault-relative path to the note, e.g. 'daily/2026-03-23.md'"),
@@ -393,7 +408,11 @@ export function registerTools(
             const { content, report } = stampFor(path, existing, args.content, args);
             const refused = await writeNoteChecked(vault, searchIndex, writeFolders, path, content);
             if (refused !== null) return refused;
-            return withReport(`Note saved: ${path}\n[Open in Obsidian](${makeDeepLink(vaultName, path)})`, report);
+            // Local mode: the revision of what was just written. (CouchDB mode's
+            // writeNote gives none back, and its read could name a later write.)
+            const revision = vault.updateNote ? undefined : await revisionAfterWrite(vault, path, content);
+            const revisionLine = revision ? `\nRevision: ${revision}` : "";
+            return withReport(`Note saved: ${path}${revisionLine}\n[Open in Obsidian](${makeDeepLink(vaultName, path)})`, report);
         },
     });
 

@@ -1,8 +1,7 @@
 import { FastMCP } from "fastmcp";
-import { join, sep } from "path";
+import { join } from "path";
 import { createHash } from "crypto";
 import { watch, readFileSync, statSync } from "fs";
-import { stat } from "fs/promises";
 import { setGlobalLogFunction, LEVEL_INFO } from "octagonal-wheels/common/logger";
 import { mountPasswordAuth, safeEqual } from "./auth.js";
 import { SearchIndex } from "./search.js";
@@ -11,13 +10,14 @@ import { buildAllowedHosts, isHostAllowed, isOriginAllowed } from "./host-guard.
 import { readOnlyVault } from "./vault-readonly.js";
 import { registerTools } from "./tools.js";
 import { parseWriteFolders, writeScopeWarnings, type WriteScope } from "./write-scope.js";
-import { parseAttachmentExtensions, isValidAttachmentPath } from "./attachment-path.js";
+import { parseAttachmentExtensions } from "./attachment-path.js";
 import { registerAttachmentTools, ATTACHMENT_WRITE_TOOLS, formatBytes } from "./attachment-tools.js";
 import { UploadRegistry, mountAttachmentUpload } from "./uploads.js";
 import { redactCredentials, describeError, describeLogMessage } from "./redact.js";
 import { parsePathNormalization, type PathNormalizationSetting } from "./path-identity-config.js";
 import { declareUtf8Charset } from "./http-charset.js";
 import { dataDirectories } from "./data-dir.js";
+import { watchLocalVault } from "./local-watch.js";
 import { loadPlugins, NoteChangeFeed, parsePluginPolicy, pluginDirectory, trackToolNames, type PluginPolicy } from "./plugins.js";
 import { parseStampConfig, type StampConfig } from "./stamp.js";
 import { DISPLAY_TIMEZONE } from "./search-format.js";
@@ -218,11 +218,12 @@ const onAttachmentChange: AttachmentChangeCallback | undefined = ATTACHMENTS_ENA
     }
     : undefined;
 
-// Note changes for plugins (ctx.vault.onNoteChange / onResync): CouchDB mode
-// only, where the change feed reports them. Each is passed on after the index
-// has it. A pass from sequence zero reports every note, so it is passed on as
-// one resync instead, once it has finished.
-const noteChanges = PLUGINS.kind !== "off" && COUCHDB_URL && vault.watchChanges ? new NoteChangeFeed() : undefined;
+// Note changes for plugins (ctx.vault.onNoteChange / onResync): in CouchDB
+// mode from the change feed, in local mode from the directory watcher
+// (local-watch.ts). Each is passed on after the index has it. A pass that
+// reads every note (from sequence zero, or local mode's startup build)
+// reports no single notes: it is passed on as one resync once it has finished.
+const noteChanges = PLUGINS.kind !== "off" && ((COUCHDB_URL && vault.watchChanges) || VAULT_PATH) ? new NoteChangeFeed() : undefined;
 
 // Sync metadata in background (server starts immediately)
 async function rebuildIndex() {
@@ -321,6 +322,8 @@ async function rebuildIndex() {
             searchIndex.replaceAttachments(await vault.listAttachments());
             console.log(`Attachment index built: ${searchIndex.attachmentCount} attachments.`);
         }
+        // Every note was read from disk, empty vault included: plugins re-read what they keep.
+        noteChanges?.resynced();
     }
     await searchIndex.saveToDisk();
     searchIndex.state = "ready";
@@ -388,50 +391,9 @@ async function syncBeforeSearch(): Promise<{ unreadable: number; error?: string 
 // --- Watch for external changes ---
 let fsWatcher: ReturnType<typeof watch> | null = null;
 if (VAULT_PATH) {
-    // Local mode: watch filesystem for changes from Obsidian
-    const pending = new Map<string, ReturnType<typeof setTimeout>>();
-    fsWatcher = watch(VAULT_PATH, { recursive: true }, (event, filename) => {
-        if (!filename) return;
-        const changedPath = filename.split(sep).join("/");
-        if (ATTACHMENTS_ENABLED && isValidAttachmentPath(changedPath)) {
-            if (pending.has(changedPath)) clearTimeout(pending.get(changedPath)!);
-            pending.set(changedPath, setTimeout(() => handleAttachmentChange(changedPath), 100));
-            return;
-        }
-        if (!filename.endsWith(".md")) return;
-        const notePath = changedPath;
-        if (notePath.startsWith(".obsidian/") || notePath.includes("/.obsidian/")) return;
-
-        // Debounce: coalesce rapid events for the same file (Obsidian fires 2-3 per save)
-        if (pending.has(notePath)) clearTimeout(pending.get(notePath)!);
-        pending.set(notePath, setTimeout(() => handleFileChange(notePath), 100));
-    });
-
-    async function handleFileChange(notePath: string) {
-        pending.delete(notePath);
-        try {
-            const content = await vault.readNote(notePath);
-            if (content !== null) {
-                const s = await stat(join(VAULT_PATH!, notePath));
-                searchIndex.update(notePath, content, s.mtimeMs);
-            } else {
-                searchIndex.remove(notePath);
-            }
-        } catch {
-            // File deleted or path blocked by safePath
-            searchIndex.remove(notePath);
-        }
-    }
-    async function handleAttachmentChange(path: string) {
-        pending.delete(path);
-        try {
-            const info = await vault.getAttachmentInfo(path);
-            if (info) searchIndex.updateAttachment(path, info.size, info.mtime);
-            else searchIndex.removeAttachment(path);
-        } catch {
-            searchIndex.removeAttachment(path);
-        }
-    }
+    // Local mode: watch the filesystem for changes from Obsidian, other
+    // programs and this server's own writes; plugins hear of each one here.
+    fsWatcher = watchLocalVault(VAULT_PATH, vault, searchIndex, { attachments: ATTACHMENTS_ENABLED, noteChanges });
     console.log("Watching vault for external changes.");
 }
 

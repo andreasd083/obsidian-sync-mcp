@@ -15,9 +15,9 @@
  * the vault only through `ctx.vault`, whose writes go through the built-in
  * tools' own write paths in tools.ts (READ_ONLY, WRITE_FOLDERS with its
  * create / update / delete permissions, the same answers, the search index
- * kept current). In CouchDB mode `ctx.vault` also has `onNoteChange` and
- * `onResync`, which pass on what the server's change feed reports (see
- * NoteChangeFeed); in local mode they are absent.
+ * kept current). `ctx.vault` also has `onNoteChange` and `onResync`, which
+ * pass on the note changes the server has indexed: from the change feed in
+ * CouchDB mode, from the directory watcher in local mode (see NoteChangeFeed).
  *
  * Trust: a plugin runs in this process with this process's rights. The
  * context gives it no way around the checks above, but nothing stops a
@@ -65,10 +65,12 @@ export interface PluginVault {
     /** Never replaces a note at `to`. */
     moveNote(from: string, to: string): Promise<void>;
     /**
-     * CouchDB mode only; absent in local mode, where a plugin has to poll.
-     * Calls `listener` after the server has indexed a change to a note, from
-     * the live change feed or from a catch-up (at startup, before a search),
-     * with the note's path and whether it was deleted. The note itself is not
+     * Calls `listener` after the server has indexed a change to a note, with
+     * the note's path and whether it was deleted. In CouchDB mode the change
+     * comes from the live change feed or a catch-up (at startup, before a
+     * search); in local mode from the directory watcher, which also sees the
+     * server's own writes and saves made outside it (a save via a temporary
+     * file and rename counts as a change to the note). The note itself is not
      * passed: read it through this vault. Calls come after the index is
      * updated and never hold it up; one change can be reported more than once
      * (by the feed and by a catch-up), so compare revisions. A listener that
@@ -77,9 +79,10 @@ export interface PluginVault {
      */
     onNoteChange?(listener: NoteChangeListener): () => void;
     /**
-     * CouchDB mode only, like onNoteChange. Calls `listener` when a catch-up
-     * from the start of the change feed has finished (at startup, or when a
-     * catch-up failed and was redone from the start). Such a pass reports no
+     * Like onNoteChange. Calls `listener` when a pass that read every note has
+     * finished: in CouchDB mode a catch-up from the start of the change feed
+     * (at startup, or when a catch-up failed and was redone from the start),
+     * in local mode the index build at startup. Such a pass reports no
      * single notes: any note may have changed or gone, so re-read what you
      * keep. Same rules as onNoteChange.
      */
@@ -236,10 +239,12 @@ export function trackToolNames(server: ToolServer): Set<string> {
 }
 
 /**
- * Passes the server's note changes on to plugins (CouchDB mode). main.ts
- * creates one when it watches the change feed and calls `noteChanged` after
- * each change it has indexed, and `resynced` after a catch-up from the start
- * of the feed, which reports no single notes. Each listener runs later, in a
+ * Passes the server's note changes on to plugins. main.ts creates one when
+ * it watches the change feed (CouchDB mode) or the vault directory (local
+ * mode, see local-watch.ts); `noteChanged` is called after each change it has
+ * indexed, and `resynced` after a pass that read every note (a catch-up from
+ * the start of the feed, or local mode's startup build), which reports no
+ * single notes. Each listener runs later, in a
  * promise job, so it never holds up the index; what it throws or rejects
  * with is logged under the plugin's name and never reaches the caller.
  */
@@ -302,7 +307,7 @@ export function guardedVault(vault: VaultBackend, searchIndex: SearchIndex, writ
         if (typeof value !== "string") refuse(`${method}: ${field} must be a string, got ${kindOf(value)}. Nothing was written.`);
     };
     const writable = () => refuse(readOnly ? READ_ONLY_MESSAGE : null);
-    // Only with a change feed: a plugin tells CouchDB mode from local mode by whether they exist.
+    // Only with a change feed (either mode); without one, a plugin has to poll.
     const watching: Pick<PluginVault, "onNoteChange" | "onResync"> = changes
         ? {
             onNoteChange: (listener) => changes.feed.onNoteChange(listener, changes.label),
@@ -444,7 +449,7 @@ export interface LoadOptions {
     vaultName: string;
     readOnly: boolean;
     writeFolders: WriteScope;
-    /** CouchDB mode: the server's note changes, offered to plugins as ctx.vault.onNoteChange and onResync. Unset: neither exists. */
+    /** The server's note changes (CouchDB or local mode), offered to plugins as ctx.vault.onNoteChange and onResync. Unset: neither exists. */
     noteChanges?: NoteChangeFeed;
     /** Local mode: the vault directory, which must not hold the plugin directory or any plugin's code. Unset or empty: none. */
     vaultPath?: string;

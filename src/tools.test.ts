@@ -289,7 +289,7 @@ describe("WRITE_FOLDERS: every note tool under every permission set", () => {
     it("create-only: a new note is indexed and gets a deep link", async () => {
         const { call, searchIndex } = await setup("Raw:create");
         const out = await call("write_note", { path: "Raw/new.md", content: "hello zebra" });
-        assert.match(out, /^Note saved: Raw\/new.md\n\[Open in Obsidian\]\(obsidian:/);
+        assert.match(out, /^Note saved: Raw\/new.md\nRevision: [1-9]\d*-[0-9a-f]+\n\[Open in Obsidian\]\(obsidian:/);
         assert.equal(searchIndex.getContent("Raw/new.md"), "hello zebra");
     });
 
@@ -541,18 +541,51 @@ describe("revisions (expected_revision)", () => {
         assert.equal(vault.content, "v2");
     });
 
-    it("local mode: no revision is shown, and expected_revision is refused rather than ignored", async () => {
+    it("local mode: a read-only revision is shown, and expected_revision is still refused rather than ignored", async () => {
         const root = await mkdtemp(join(tmpdir(), "tools-rev-"));
         try {
             const vault = new LocalVault(root);
             await vault.writeNote("a.md", "v1");
             const call = setup(vault);
-            assert.ok(!(await call("read_note", { path: "a.md" })).includes("Revision:"));
-            assert.equal(await call("write_note", { path: "a.md", content: "v2", expected_revision: "1-a" }), NO_REVISIONS_MESSAGE);
-            assert.equal(await call("edit_note", { path: "a.md", content: "v3", expected_revision: "1-a" }), NO_REVISIONS_MESSAGE);
+            const revisionIn = (answer: string) => answer.match(/\nRevision: (\S+)\n/)?.[1];
+            const read1 = revisionIn(await call("read_note", { path: "a.md" }));
+            assert.match(read1 ?? "", /^[1-9]\d*-[0-9a-f]+$/, "read_note shows a revision shaped like expected_revision");
+            assert.equal(revisionIn(await call("get_note_metadata", { path: "a.md" })), read1, "get_note_metadata: the same revision for the same version");
+            // A local revision passes the schema, but no write is conditional on it.
+            assert.equal(await call("write_note", { path: "a.md", content: "v2", expected_revision: read1 }), NO_REVISIONS_MESSAGE);
+            assert.equal(await call("edit_note", { path: "a.md", content: "v3", expected_revision: read1 }), NO_REVISIONS_MESSAGE);
             assert.equal(await vault.readNote("a.md"), "v1");
-            // Without expected_revision, local mode works as before.
-            assert.match(await call("edit_note", { path: "a.md", content: "v4" }), /^Note edited \(append\): a\.md\n\[Open/);
+            assert.ok(NO_REVISIONS_MESSAGE.includes("Nothing was written") && !NO_REVISIONS_MESSAGE.includes("no revisions"));
+            // Without expected_revision, writes report the revision of what they wrote.
+            const edited = await call("edit_note", { path: "a.md", content: "v4" });
+            assert.match(edited, /^Note edited \(append\): a\.md\nRevision: \S+\n\[Open/);
+            const afterEdit = revisionIn(edited);
+            assert.notEqual(afterEdit, read1);
+            assert.equal(revisionIn(await call("read_note", { path: "a.md" })), afterEdit);
+            assert.equal(revisionIn(await call("get_note_metadata", { path: "a.md" })), afterEdit);
+            const saved = await call("write_note", { path: "a.md", content: "v5" });
+            assert.match(saved, /^Note saved: a\.md\nRevision: \S+\n\[Open/);
+            assert.equal(revisionIn(await call("read_note", { path: "a.md" })), revisionIn(saved));
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+
+    it("local mode: no revision line after a write when the note on disk is not what was written", async () => {
+        const root = await mkdtemp(join(tmpdir(), "tools-rev-"));
+        try {
+            const vault = new LocalVault(root);
+            await vault.writeNote("a.md", "v1");
+            // Another writer gets in between the write and the read-back.
+            const racing = Object.create(vault);
+            racing.writeNote = async (p: string, c: string, o: any) => {
+                const ok = await vault.writeNote(p, c, o);
+                await vault.writeNote(p, "other writer");
+                return ok;
+            };
+            const call = setup(racing);
+            assert.match(await call("edit_note", { path: "a.md", content: "v2" }), /^Note edited \(append\): a\.md\n\[Open/);
+            assert.match(await call("write_note", { path: "a.md", content: "v3" }), /^Note saved: a\.md\n\[Open/);
         } finally {
             await rm(root, { recursive: true, force: true });
         }

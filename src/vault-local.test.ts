@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile, mkdir, unlink, readFile, readdir, chmod, stat }
 import { watch, existsSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { LocalVault } from "./vault-local.js";
+import { LocalVault, localRevision, readConsistentFile } from "./vault-local.js";
 import { AttachmentExistsError, AttachmentMoveIncompleteError, NoteExistsError, NoteNotFoundError } from "./vault-backend.js";
 import { SearchIndex } from "./search.js";
 
@@ -405,6 +405,62 @@ describe("edit_note operations (string manipulation)", () => {
         const idx = existing.indexOf(oldText);
         const secondIdx = existing.indexOf(oldText, idx + 1);
         assert.notEqual(secondIdx, -1, "should find multiple matches");
+    });
+});
+
+describe("local revisions", () => {
+    const shape = /^[1-9]\d*-[0-9a-f]+$/;
+
+    it("localRevision: mtime in ns and a hash of the bytes, in the expected_revision shape", () => {
+        const a = localRevision(1_765_000_000_123_456_789n, Buffer.from("abc"));
+        assert.match(a, shape);
+        assert.ok(a.startsWith("1765000000123456789-"));
+        assert.equal(a, localRevision(1_765_000_000_123_456_789n, Buffer.from("abc")));
+        // Same mtime tick, same size, other bytes: another revision.
+        assert.notEqual(a, localRevision(1_765_000_000_123_456_789n, Buffer.from("abd")));
+        assert.notEqual(a, localRevision(1_765_000_000_123_456_790n, Buffer.from("abc")));
+        // A file dated at the epoch still gets a positive leading number.
+        assert.match(localRevision(0n, Buffer.from("")), shape);
+    });
+
+    it("readNoteRevision and getMetadata give the same revision for the same version, and a new one after a change", async () => {
+        await vault.writeNote("rev/a.md", "---\ntitle: x\n---\nhello\n");
+        const r1 = await vault.readNoteRevision("rev/a.md");
+        const m1 = await vault.getMetadata("rev/a.md");
+        assert.ok(r1 && m1);
+        assert.equal(r1.content, "---\ntitle: x\n---\nhello\n");
+        assert.match(r1.revision, shape);
+        assert.equal(m1.revision, r1.revision);
+        assert.equal(m1.size, Buffer.byteLength(r1.content));
+        assert.equal(m1.frontmatter.title, "x");
+        // Same length, written straight after: the hash tells them apart even within one mtime tick.
+        await vault.writeNote("rev/a.md", "---\ntitle: x\n---\nhellO\n");
+        const r2 = await vault.readNoteRevision("rev/a.md");
+        assert.ok(r2);
+        assert.notEqual(r2.revision, r1.revision);
+        assert.equal((await vault.getMetadata("rev/a.md"))!.revision, r2.revision);
+    });
+
+    it("readNoteRevision keeps a BOM, as readNote does", async () => {
+        await writeFile(join(tmpDir, "rev-bom.md"), "\uFEFFbom");
+        assert.equal((await vault.readNoteRevision("rev-bom.md"))!.content, await vault.readNote("rev-bom.md"));
+    });
+
+    it("readNoteRevision and getMetadata: null for a missing note; path checks still apply", async () => {
+        assert.equal(await vault.readNoteRevision("rev/missing.md"), null);
+        assert.equal(await vault.getMetadata("rev/missing.md"), null);
+        await assert.rejects(() => vault.readNoteRevision("../etc/passwd.md"), /Path traversal blocked|Invalid note path/);
+    });
+
+    it("readConsistentFile: text, size and mtime from one handle", async () => {
+        const full = join(tmpDir, "rev-raw.md");
+        await writeFile(full, "åäö");
+        const r = await readConsistentFile(full);
+        assert.ok(r);
+        assert.equal(r.content, "åäö");
+        assert.equal(r.size, 6);
+        assert.ok(Math.abs(r.mtimeMs - (await stat(full)).mtimeMs) < 1);
+        assert.equal(await readConsistentFile(join(tmpDir, "rev-none.md")), null);
     });
 });
 

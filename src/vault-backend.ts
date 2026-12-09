@@ -5,7 +5,11 @@ export interface NoteInfo extends NoteMetadata {
     size: number;
     ctime: number;
     mtime: number;
-    /** CouchDB mode: the note's current revision (`_rev`), opaque. Undefined in local mode. */
+    /**
+     * The note's current revision, opaque: in CouchDB mode its `_rev`, in local
+     * mode its mtime and a hash of its bytes (see localRevision in
+     * vault-local.ts). Only CouchDB mode's can be passed as expected_revision.
+     */
     revision?: string;
 }
 
@@ -139,8 +143,9 @@ export interface VaultBackend {
     writeNote(path: string, content: string, options?: NoteWriteOptions): Promise<boolean>;
     deleteNote(path: string): Promise<boolean>;
     /**
-     * CouchDB mode only: the note and the revision it was read at, from one
-     * fetch. Absent in local mode, which has no revisions.
+     * The note and the revision it was read at, from one fetch (CouchDB mode)
+     * or one read through one file handle (local mode); the revision is the one
+     * getMetadata gives for the same version.
      */
     readNoteRevision?(path: string): Promise<RevisedNote | null>;
     /**

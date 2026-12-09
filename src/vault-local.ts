@@ -1,14 +1,79 @@
-import { readFile, writeFile, unlink, mkdir, stat, lstat, realpath, rename, link, copyFile } from "fs/promises";
+import { open, readFile, writeFile, unlink, mkdir, stat, lstat, realpath, rename, link, copyFile } from "fs/promises";
+import { createHash } from "crypto";
 import { basename, dirname, join, relative, resolve, sep } from "path";
 import { realpathSync, constants } from "fs";
 import { glob } from "fs/promises";
 import { parseFrontmatterAndLinks } from "./parse.js";
 import { validateNotePath, isValidNotePath } from "./note-path.js";
 import { validateAttachmentPath, isValidAttachmentPath } from "./attachment-path.js";
-import { AttachmentExistsError, AttachmentMoveIncompleteError, NoteExistsError, NoteNotFoundError, type NoteWriteOptions, type VaultBackend, type NoteInfo, type NoteListing, type AttachmentInfo, type WriteOptions, type MoveOptions } from "./vault-backend.js";
+import { AttachmentExistsError, AttachmentMoveIncompleteError, NoteExistsError, NoteNotFoundError, type NoteWriteOptions, type VaultBackend, type NoteInfo, type NoteListing, type AttachmentInfo, type WriteOptions, type MoveOptions, type RevisedNote } from "./vault-backend.js";
 
 // Not defined on Windows, which has no symlinks a non-admin can create anyway.
 const NOFOLLOW = constants.O_NOFOLLOW ?? 0;
+
+/** Reads of a note that changed while it was read, before giving up. */
+const READ_ATTEMPTS = 5;
+
+/**
+ * Local mode's revision of a note: `<mtime in ns>-<first 16 hex of sha256 of
+ * the bytes>`. The hash makes two versions with the same mtime tick (coarse
+ * kernel timestamps, a same-size rewrite within a few ms) differ, and covers
+ * the size. It has the `<number>-<hex>` shape of a CouchDB revision but is not
+ * one: it only tells versions apart, and no conditional write takes it.
+ */
+export function localRevision(mtimeNs: bigint, bytes: Uint8Array): string {
+    // A file dated at or before the epoch would give "0-..." or "-5-...";
+    // keep the leading number positive, as the expected_revision shape wants.
+    const stamp = mtimeNs > 0n ? mtimeNs : 1n;
+    return `${stamp}-${createHash("sha256").update(bytes).digest("hex").slice(0, 16)}`;
+}
+
+/** One consistent read of a note: its text, its revision and the stat it was read at. */
+export interface LocalRead {
+    content: string;
+    revision: string;
+    size: number;
+    mtimeMs: number;
+    ctimeMs: number;
+}
+
+/**
+ * Read `fullPath` through one file handle: fstat, read, fstat again, and try
+ * again unless both stats agree on mtime and size and the size is the number
+ * of bytes read, so text and revision name the same version. A save via a
+ * temporary file and rename swaps the file under the name, but the handle
+ * keeps the old one, which is still one consistent version. Null when the
+ * file is absent; throws when it kept changing.
+ */
+export async function readConsistentFile(fullPath: string, attempts = READ_ATTEMPTS): Promise<LocalRead | null> {
+    for (let i = 0; i < attempts; i++) {
+        let fh;
+        try {
+            fh = await open(fullPath, "r");
+        } catch (e: any) {
+            if (e.code === "ENOENT" || e.code === "ENOTDIR" || e.code === "EISDIR") return null;
+            throw e;
+        }
+        try {
+            const before = await fh.stat({ bigint: true });
+            if (!before.isFile()) return null;
+            const bytes = await fh.readFile();
+            const after = await fh.stat({ bigint: true });
+            if (before.mtimeNs !== after.mtimeNs || before.size !== after.size || after.size !== BigInt(bytes.length)) continue;
+            return {
+                // As readFile(path, "utf-8") decodes: a BOM is kept, as readNote keeps it.
+                content: bytes.toString("utf-8"),
+                revision: localRevision(after.mtimeNs, bytes),
+                size: bytes.length,
+                mtimeMs: Number(after.mtimeNs) / 1e6,
+                ctimeMs: Number(after.birthtimeNs) / 1e6,
+            };
+        } finally {
+            await fh.close();
+        }
+    }
+    throw new Error(`Note kept changing during ${attempts} reads`);
+}
 
 export class LocalVault implements VaultBackend {
     private root: string;
@@ -290,19 +355,33 @@ export class LocalVault implements VaultBackend {
         return result === "moved";
     }
 
+    /**
+     * The note and its revision (see localRevision) from one read; the same
+     * revision getMetadata gives for the same version. Read-only: local mode
+     * has no conditional write, so expected_revision is still refused.
+     */
+    async readNoteRevision(path: string): Promise<RevisedNote | null> {
+        const fullPath = await this.safePath(path, "note");
+        try {
+            const r = await readConsistentFile(fullPath);
+            return r ? { content: r.content, revision: r.revision } : null;
+        } catch {
+            return null;
+        }
+    }
+
     async getMetadata(path: string): Promise<NoteInfo | null> {
         const fullPath = await this.safePath(path, "note");
         try {
-            const [content, s] = await Promise.all([
-                readFile(fullPath, "utf-8"),
-                stat(fullPath),
-            ]);
+            const r = await readConsistentFile(fullPath);
+            if (!r) return null;
             return {
                 path,
-                size: s.size,
-                ctime: s.birthtimeMs,
-                mtime: s.mtimeMs,
-                ...parseFrontmatterAndLinks(content),
+                size: r.size,
+                ctime: r.ctimeMs,
+                mtime: r.mtimeMs,
+                revision: r.revision,
+                ...parseFrontmatterAndLinks(r.content),
             };
         } catch {
             return null;
